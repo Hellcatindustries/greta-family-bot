@@ -1,4 +1,4 @@
-# Greta — Fosterlang Household Telegram bot
+# Greta — Fosterlang Household PA, a Telegram bot
 
 Message Greta on Telegram and she files it into the right list in your Notion hub,
 **instantly**. She writes to Notion directly with her own integration token, so she
@@ -10,6 +10,23 @@ keeps working even when your computer is off.
 /dream buy a boat        ->  Dreams In Motion
 /idea friday pizza       ->  Ideas Hub
 ```
+
+Greta is also your family PA and keeps an eye on the Notion board for both of you:
+
+```
+/agenda  (or "what's on today?")          ->  upcoming Outlook events
+/list [shopping|todo|dreams|ideas]        ->  show open items (or "what's on the shopping list?")
+/done milk  (or "bought the milk")        ->  ticks the item off (archives it in Notion)
+/plan  (or "help me get organised")       ->  checks the board + calendar and says what to tackle first
+```
+
+Without being asked, she messages everyone in `ALLOWED_USER_IDS`:
+- **Morning rundown** (8am): overdue / due-today / due-this-week to-dos, shopping list, calendar.
+- **Afternoon nudge** (3pm): what is still overdue, due today, or has been sitting for `STALE_DAYS` days. Silent if nothing needs attention.
+- **Weekly planning** (Sundays, after the morning rundown): the week ahead, plus ideas parked. With `ANTHROPIC_API_KEY` set she adds a short prioritised suggestion.
+
+To get due-date nudges, give the To-Do List a **Date** property (a name containing "due" is preferred). Items marked Done (checkbox or Status) are ignored.
+
 
 A plain message with no command goes to your default list (Shopping List unless you change `DEFAULT_LIST`).
 
@@ -56,6 +73,8 @@ In Railway → your service → **Variables**, add (see `.env.example`):
 | `NOTION_TOKEN` | the integration secret from Step 1 |
 | `ALLOWED_USER_IDS` | e.g. `111111111,222222222` (optional) |
 | `DEFAULT_LIST` | `shopping` (optional) |
+| `BOT_NAME` | what she calls herself, default `Greta` (optional) |
+| `STALE_DAYS` / `WEEKLY_REVIEW_DAY` | tuning for nudges (optional, defaults 7 / 6=Sunday) |
 
 Make sure the service **start command** is `python bot.py` (the included `Procfile`
 sets this as a `worker`). Because Greta uses long-polling she needs **no** public URL
@@ -71,6 +90,21 @@ todo call the plumber
 You should get a ✅ reply, and the item should appear in Notion within a second or two.
 
 ---
+
+## Shared family calendar
+
+Text Greta an appointment ("dentist Tuesday 2pm for 30 min" or `/cal ...`) and she adds it to a
+calendar you both can see. Set these in Railway alongside the `MS_*` variables:
+
+| Variable | Value |
+| --- | --- |
+| `MS_CALENDAR_NAME` | e.g. `Family`. Greta finds or creates this calendar in the `MS_USER_EMAIL` mailbox and uses it for new events, `/agenda` and reminders. Leave blank to use the primary calendar. |
+| `MS_SHARE_WITH` | Nicky's work/school email (comma-separate more). Greta gives them edit access to the calendar on startup. |
+
+If Nicky is not in the same Microsoft 365 tenant, or sharing fails (check the Railway logs), share
+the calendar yourself: Outlook → Calendar → right-click **Family** → **Sharing and permissions** →
+add Nicky with **Can edit**. The Azure app needs `Calendars.ReadWrite` (application permission,
+admin consent).
 
 ## How it works (short version)
 - **Telegram → Greta:** Telegram pushes each message to the running bot (long-polling),
