@@ -29,6 +29,8 @@ Environment variables (set in Railway):
     CLASSIFIER_MODEL   (optional)  default: claude-haiku-4-5-20251001
     # Outlook calendar (Microsoft Graph, client-credentials):
     MS_CLIENT_ID, MS_CLIENT_SECRET, MS_TENANT_ID, MS_USER_EMAIL
+    MS_CALENDAR_NAME   (optional)  use a named shared calendar (e.g. "Family"); created if missing
+    MS_SHARE_WITH      (optional)  comma-separated emails to give edit access to that calendar
     TIMEZONE           (optional)  IANA tz (default: Australia/Sydney)
     MORNING_HOUR       (optional)  default 8    AFTERNOON_HOUR default 15
     STALE_DAYS         (optional)  flag to-dos open longer than this (default 7)
@@ -101,6 +103,11 @@ MS_TENANT_ID = os.environ.get("MS_TENANT_ID", "").strip()
 MS_USER_EMAIL = os.environ.get("MS_USER_EMAIL", "").strip()
 TIMEZONE = os.environ.get("TIMEZONE", "Australia/Sydney").strip()
 BOT_NAME = os.environ.get("BOT_NAME", "Greta").strip() or "Greta"
+MS_CALENDAR_NAME = os.environ.get("MS_CALENDAR_NAME", "").strip()
+MS_SHARE_WITH = [
+    e.strip() for e in os.environ.get("MS_SHARE_WITH", "").split(",") if e.strip()
+]
+CAL_LABEL = MS_CALENDAR_NAME or "Outlook"
 CALENDAR_ENABLED = all([MS_CLIENT_ID, MS_CLIENT_SECRET, MS_TENANT_ID, MS_USER_EMAIL])
 
 MORNING_HOUR = _int_env("MORNING_HOUR", 8)
@@ -342,13 +349,62 @@ async def graph_token() -> str:
         return r.json()["access_token"]
 
 
+_calendar_base = None
+
+
+async def calendar_base(token: str) -> str:
+    """Graph URL prefix for the family calendar (named calendar, or the primary one)."""
+    global _calendar_base
+    if _calendar_base:
+        return _calendar_base
+    user = f"https://graph.microsoft.com/v1.0/users/{MS_USER_EMAIL}"
+    if not MS_CALENDAR_NAME:
+        _calendar_base = user
+        return _calendar_base
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    async with httpx.AsyncClient(timeout=30) as client:
+        r = await client.get(f"{user}/calendars", headers=headers, params={"$top": "100"})
+        if r.status_code >= 300:
+            log.error("Graph list calendars failed (%s): %s", r.status_code, r.text)
+            return user
+        cal = next(
+            (c for c in r.json().get("value", []) if c.get("name", "").lower() == MS_CALENDAR_NAME.lower()),
+            None,
+        )
+        if cal is None:
+            r = await client.post(f"{user}/calendars", headers=headers, json={"name": MS_CALENDAR_NAME})
+            if r.status_code >= 300:
+                log.error("Graph create calendar failed (%s): %s", r.status_code, r.text)
+                return user
+            cal = r.json()
+            log.info("Created shared calendar '%s'", MS_CALENDAR_NAME)
+        base = f"{user}/calendars/{cal['id']}"
+        for email in MS_SHARE_WITH:
+            pr = await client.post(
+                f"{base}/calendarPermissions",
+                headers=headers,
+                json={
+                    "emailAddress": {"name": email, "address": email},
+                    "isInsideOrganization": True,
+                    "isRemovable": True,
+                    "role": "write",
+                },
+            )
+            if pr.status_code >= 300:
+                log.warning("Sharing calendar with %s failed (%s): %s", email, pr.status_code, pr.text)
+            else:
+                log.info("Shared '%s' calendar with %s (can edit)", MS_CALENDAR_NAME, email)
+    _calendar_base = base
+    return base
+
+
 async def create_event(subject, start_dt, end_dt):
     try:
         token = await graph_token()
     except Exception as exc:  # noqa: BLE001
         log.error("Graph token error: %s", exc)
         return False, "couldn't sign in to Microsoft"
-    url = f"https://graph.microsoft.com/v1.0/users/{MS_USER_EMAIL}/events"
+    url = f"{await calendar_base(token)}/events"
     body = {
         "subject": subject,
         "start": {"dateTime": start_dt.strftime("%Y-%m-%dT%H:%M:%S"), "timeZone": TIMEZONE},
@@ -375,7 +431,7 @@ async def list_events(start_dt, end_dt):
     except Exception as exc:  # noqa: BLE001
         log.error("Graph token error (list): %s", exc)
         return []
-    url = f"https://graph.microsoft.com/v1.0/users/{MS_USER_EMAIL}/calendarView"
+    url = f"{await calendar_base(token)}/calendarView"
     params = {
         "startDateTime": start_dt.isoformat(),
         "endDateTime": end_dt.isoformat(),
@@ -534,7 +590,7 @@ async def file_to_calendar(update: Update, subject, start_dt, end_dt) -> None:
     ok, msg = await create_event(subject or "Appointment", start_dt, end_dt)
     if ok:
         await update.message.reply_text(
-            f"📅 Added “{subject}” to your Outlook calendar\n{fmt(start_dt)} – {_clock(end_dt)}"
+            f"📅 Added “{subject}” to the {CAL_LABEL} calendar\n{fmt(start_dt)} – {_clock(end_dt)}"
         )
     else:
         await update.message.reply_text(f"Couldn't add that to the calendar — {msg}.")
@@ -890,6 +946,11 @@ async def post_init(app: Application) -> None:
         "Smart routing: %s | Calendar: %s | Reminders: %s",
         SMART, CALENDAR_ENABLED, REMINDERS_ENABLED,
     )
+    if CALENDAR_ENABLED and MS_CALENDAR_NAME:
+        try:
+            await calendar_base(await graph_token())
+        except Exception as exc:  # noqa: BLE001
+            log.error("Could not set up the shared calendar: %s", exc)
 
 
 def main() -> None:

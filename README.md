@@ -91,6 +91,21 @@ You should get a ✅ reply, and the item should appear in Notion within a second
 
 ---
 
+## Shared family calendar
+
+Text Greta an appointment ("dentist Tuesday 2pm for 30 min" or `/cal ...`) and she adds it to a
+calendar you both can see. Set these in Railway alongside the `MS_*` variables:
+
+| Variable | Value |
+| --- | --- |
+| `MS_CALENDAR_NAME` | e.g. `Family`. Greta finds or creates this calendar in the `MS_USER_EMAIL` mailbox and uses it for new events, `/agenda` and reminders. Leave blank to use the primary calendar. |
+| `MS_SHARE_WITH` | Nicky's work/school email (comma-separate more). Greta gives them edit access to the calendar on startup. |
+
+If Nicky is not in the same Microsoft 365 tenant, or sharing fails (check the Railway logs), share
+the calendar yourself: Outlook → Calendar → right-click **Family** → **Sharing and permissions** →
+add Nicky with **Can edit**. The Azure app needs `Calendars.ReadWrite` (application permission,
+admin consent).
+
 ## How it works (short version)
 - **Telegram → Greta:** Telegram pushes each message to the running bot (long-polling),
   so it's effectively instant.
