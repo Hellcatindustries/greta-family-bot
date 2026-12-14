@@ -1,4 +1,4 @@
-# Nicky (formerly Greta) — Fosterlang Household PA, a Telegram bot
+# Greta — Fosterlang Household PA, a Telegram bot
 
 Message Greta on Telegram and she files it into the right list in your Notion hub,
 **instantly**. She writes to Notion directly with her own integration token, so she
@@ -11,7 +11,7 @@ keeps working even when your computer is off.
 /idea friday pizza       ->  Ideas Hub
 ```
 
-Nicky is also your family PA and keeps an eye on the Notion board:
+Greta is also your family PA and keeps an eye on the Notion board for both of you:
 
 ```
 /agenda  (or "what's on today?")          ->  upcoming Outlook events
@@ -73,7 +73,7 @@ In Railway → your service → **Variables**, add (see `.env.example`):
 | `NOTION_TOKEN` | the integration secret from Step 1 |
 | `ALLOWED_USER_IDS` | e.g. `111111111,222222222` (optional) |
 | `DEFAULT_LIST` | `shopping` (optional) |
-| `BOT_NAME` | what she calls herself, default `Nicky` (optional) |
+| `BOT_NAME` | what she calls herself, default `Greta` (optional) |
 | `STALE_DAYS` / `WEEKLY_REVIEW_DAY` | tuning for nudges (optional, defaults 7 / 6=Sunday) |
 
 Make sure the service **start command** is `python bot.py` (the included `Procfile`

@@ -1,5 +1,5 @@
 """
-Nicky (formerly Greta) — the Fosterlang Household PA, a Telegram bot.
+Greta — the Fosterlang Household PA, a Telegram bot.
 
 Message the bot in plain English and she works out where it belongs and files it:
 
@@ -24,7 +24,7 @@ Environment variables (set in Railway):
     TELEGRAM_TOKEN     (required)  from @BotFather  (TELEGRAM_BOT_TOKEN also works)
     NOTION_TOKEN       (required)  Notion internal integration secret (ntn_...)
     ANTHROPIC_API_KEY  (optional)  enables smart routing to all sections
-    BOT_NAME           (optional)  what the bot calls herself (default: Nicky)
+    BOT_NAME           (optional)  what the bot calls herself (default: Greta)
     ALLOWED_USER_ID    (optional)  comma-separated Telegram user IDs (also who gets reminders)
     CLASSIFIER_MODEL   (optional)  default: claude-haiku-4-5-20251001
     # Outlook calendar (Microsoft Graph, client-credentials):
@@ -100,7 +100,7 @@ MS_CLIENT_SECRET = os.environ.get("MS_CLIENT_SECRET", "").strip()
 MS_TENANT_ID = os.environ.get("MS_TENANT_ID", "").strip()
 MS_USER_EMAIL = os.environ.get("MS_USER_EMAIL", "").strip()
 TIMEZONE = os.environ.get("TIMEZONE", "Australia/Sydney").strip()
-BOT_NAME = os.environ.get("BOT_NAME", "Nicky").strip() or "Nicky"
+BOT_NAME = os.environ.get("BOT_NAME", "Greta").strip() or "Greta"
 CALENDAR_ENABLED = all([MS_CLIENT_ID, MS_CLIENT_SECRET, MS_TENANT_ID, MS_USER_EMAIL])
 
 MORNING_HOUR = _int_env("MORNING_HOUR", 8)
