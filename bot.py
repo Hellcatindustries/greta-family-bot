@@ -19,6 +19,7 @@ Environment variables (set in Railway):
     TELEGRAM_TOKEN     (required)  from @BotFather  (TELEGRAM_BOT_TOKEN also works)
     NOTION_TOKEN       (required)  Notion internal integration secret (ntn_...)
     ANTHROPIC_API_KEY  (optional)  enables smart routing to all sections
+    BOT_NAME           (optional)  what the bot calls herself (default: Greta)
     ALLOWED_USER_ID    (optional)  comma-separated Telegram user IDs (also who gets reminders)
     CLASSIFIER_MODEL   (optional)  default: claude-haiku-4-5-20251001
     # Outlook calendar (Microsoft Graph, client-credentials):
@@ -92,6 +93,7 @@ MS_CLIENT_SECRET = os.environ.get("MS_CLIENT_SECRET", "").strip()
 MS_TENANT_ID = os.environ.get("MS_TENANT_ID", "").strip()
 MS_USER_EMAIL = os.environ.get("MS_USER_EMAIL", "").strip()
 TIMEZONE = os.environ.get("TIMEZONE", "Australia/Sydney").strip()
+BOT_NAME = os.environ.get("BOT_NAME", "Greta").strip() or "Greta"
 CALENDAR_ENABLED = all([MS_CLIENT_ID, MS_CLIENT_SECRET, MS_TENANT_ID, MS_USER_EMAIL])
 
 MORNING_HOUR = _int_env("MORNING_HOUR", 8)
@@ -107,7 +109,19 @@ LIST_TITLES = {
     "idea": "Ideas Hub",
 }
 LIST_LABEL = dict(LIST_TITLES)
-SECTIONS = set(LIST_TITLES) | {"calendar"}
+SECTIONS = set(LIST_TITLES) | {"calendar", "agenda", "list", "done"}
+LIST_ALIASES = {
+    "shop": "shopping", "shopping": "shopping", "groceries": "shopping",
+    "todo": "todo", "todos": "todo", "to-do": "todo", "tasks": "todo",
+    "dream": "dream", "dreams": "dream",
+    "idea": "idea", "ideas": "idea",
+}
+LIST_NAME_RE = re.compile(r"\b(shopping|groceries|to-?dos?|tasks|dreams?|ideas?)\b", re.I)
+LIST_QUERY_RE = re.compile(r"^(show|list|what'?s|whats|what is|what do we have|what do we need)\b", re.I)
+AGENDA_RE = re.compile(
+    r"^(agenda|schedule|what'?s on|whats on|what'?s happening|what have i got|what do i have)\b", re.I
+)
+DONE_RE = re.compile(r"^(done|finished|completed|ticked off|tick off|got the|bought the)\s+(.+)$", re.I)
 
 FILLER_PREFIXES = ("add ", "buy ", "get ", "grab ", "need ", "pick up ", "we need ")
 TIME_RE = re.compile(r"\b(\d{1,2}\s*:\s*\d{2}\s*(am|pm)?|\d{1,2}\s*(am|pm))\b", re.I)
@@ -181,6 +195,75 @@ async def add_to_list(key: str, text: str) -> bool:
         log.error("Notion create failed (%s): %s", resp.status_code, resp.text)
         return False
     return True
+
+
+def _page_title(page) -> str:
+    for prop in (page.get("properties") or {}).values():
+        if prop.get("type") == "title":
+            return "".join(t.get("plain_text", "") for t in prop.get("title", [])).strip()
+    return ""
+
+
+async def list_items(key: str, limit: int = 50):
+    """Return [(page_id, title)] for a list, oldest first, or None if unreachable."""
+    db_id = _db_ids.get(key)
+    if not db_id:
+        await resolve_databases()
+        db_id = _db_ids.get(key)
+    if not db_id:
+        return None
+    payload = {
+        "page_size": limit,
+        "sorts": [{"timestamp": "created_time", "direction": "ascending"}],
+    }
+    async with httpx.AsyncClient(timeout=30) as client:
+        resp = await client.post(
+            f"https://api.notion.com/v1/databases/{db_id}/query",
+            headers=NOTION_HEADERS,
+            json=payload,
+        )
+    if resp.status_code >= 300:
+        log.error("Notion query failed (%s): %s", resp.status_code, resp.text)
+        return None
+    items = []
+    for page in resp.json().get("results", []):
+        title = _page_title(page)
+        if title:
+            items.append((page["id"], title))
+    return items
+
+
+def _match_item(items, query: str):
+    q = query.strip().lower()
+    for pid, title in items:
+        if title.lower() == q:
+            return pid, title
+    for pid, title in items:
+        if q in title.lower() or title.lower() in q:
+            return pid, title
+    return None
+
+
+async def complete_item(keys, query: str):
+    """Archive the first item matching `query` across lists `keys`. -> (title, key) or None."""
+    for key in keys:
+        items = await list_items(key)
+        if not items:
+            continue
+        hit = _match_item(items, query)
+        if not hit:
+            continue
+        async with httpx.AsyncClient(timeout=30) as client:
+            resp = await client.patch(
+                f"https://api.notion.com/v1/pages/{hit[0]}",
+                headers=NOTION_HEADERS,
+                json={"archived": True},
+            )
+        if resp.status_code >= 300:
+            log.error("Notion archive failed (%s): %s", resp.status_code, resp.text)
+            continue
+        return hit[1], key
+    return None
 
 
 # --- Microsoft Graph (Outlook calendar) --------------------------------------
@@ -281,15 +364,21 @@ def parse_event_from_text(text: str):
 # --- AI classifier -----------------------------------------------------------
 
 CLASSIFY_SYSTEM = (
-    "You are Greta, a family household assistant. Read the user's message and put it "
+    "You are {name}, a family household assistant and personal assistant. Read the user's message and put it "
     "in exactly ONE section, with a cleaned short title.\n\n"
     "Sections:\n"
     "- shopping: groceries/household items to buy (milk, dish soap, batteries)\n"
     "- todo: tasks, chores, errands, reminders to do (call plumber, pay rego, mow lawn)\n"
     "- dream: big long-term family goals/aspirations (buy a boat, trip to Japan, get married)\n"
     "- idea: fun ideas or suggestions to consider (pizza night, redo the garden, weekend away)\n"
-    "- calendar: an appointment/event with a specific date and time (hair appt Wed 11:30am)\n\n"
-    'Return ONLY minified JSON: {{"section":"shopping|todo|dream|idea|calendar",'
+    "- calendar: an appointment/event with a specific date and time (hair appt Wed 11:30am)\n"
+    "- agenda: a question about what is coming up on the calendar (what's on today / this week)\n"
+    "- list: a request to see a list's contents (what's on the shopping list); set list_section to "
+    "shopping|todo|dream|idea, or null for all lists\n"
+    "- done: the user says something is finished or bought and should be ticked off; "
+    "title is the item\n\n"
+    'Return ONLY minified JSON: {{"section":"shopping|todo|dream|idea|calendar|agenda|list|done",'
+    '"list_section":"shopping|todo|dream|idea|null",'
     '"title":"short cleaned title","start":"YYYY-MM-DDTHH:MM or null",'
     '"duration_min":integer or null}}\n'
     "Strip filler like 'add', 'remember to', 'we need to'. For calendar resolve the "
@@ -299,7 +388,7 @@ CLASSIFY_SYSTEM = (
 
 
 async def classify(text: str):
-    system = CLASSIFY_SYSTEM.format(today=now_local().strftime("%A %Y-%m-%d %H:%M"), tz=TIMEZONE)
+    system = CLASSIFY_SYSTEM.format(name=BOT_NAME, today=now_local().strftime("%A %Y-%m-%d %H:%M"), tz=TIMEZONE)
     body = {
         "model": CLASSIFIER_MODEL,
         "max_tokens": 200,
@@ -376,7 +465,7 @@ async def file_to_list(update: Update, key: str, text: str) -> None:
         await update.message.reply_text(f"Added “{text}” to {LIST_LABEL[key]} ✅")
     else:
         await update.message.reply_text(
-            f"Couldn't reach {LIST_LABEL[key]} in Notion — check Greta is connected to the hub page."
+            f"Couldn't reach {LIST_LABEL[key]} in Notion — check {BOT_NAME} is connected to the hub page."
         )
 
 
@@ -471,9 +560,7 @@ async def cmd_cal(u, c):
     if authorized(u): await route_calendar(u, " ".join(c.args))
 
 
-async def cmd_agenda(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not authorized(update):
-        return
+async def send_agenda(update: Update) -> None:
     if not CALENDAR_ENABLED:
         await update.message.reply_text("The calendar isn't switched on yet.")
         return
@@ -483,36 +570,114 @@ async def cmd_agenda(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await update.message.reply_text(format_agenda("📅 Here's your agenda:", events))
 
 
+async def cmd_agenda(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if authorized(update):
+        await send_agenda(update)
+
+
+def format_list(key: str, items) -> str:
+    if items is None:
+        return f"Couldn't reach {LIST_LABEL[key]} in Notion — check {BOT_NAME} is connected to the hub page."
+    if not items:
+        return f"{LIST_LABEL[key]}: all clear ✨"
+    lines = [f"{LIST_LABEL[key]} ({len(items)}):"]
+    lines += [f"  • {title}" for _, title in items]
+    return "\n".join(lines)
+
+
+async def send_lists(update: Update, key=None) -> None:
+    keys = [key] if key else list(LIST_TITLES)
+    parts = [format_list(k, await list_items(k)) for k in keys]
+    await update.message.reply_text("\n\n".join(parts))
+
+
+async def do_done(update: Update, query: str, key=None) -> None:
+    query = (query or "").strip()
+    if not query:
+        await update.message.reply_text("Tell me what's done, e.g. /done milk")
+        return
+    keys = [key] if key else ["shopping", "todo", "idea", "dream"]
+    hit = await complete_item(keys, query)
+    if hit:
+        await update.message.reply_text(f"Ticked off “{hit[0]}” from {LIST_LABEL[hit[1]]} ✔️")
+    else:
+        await update.message.reply_text(f"I couldn't find “{query}” on your lists.")
+
+
+async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not authorized(update):
+        return
+    arg = " ".join(context.args).strip().lower()
+    key = LIST_ALIASES.get(arg) if arg else None
+    if arg and key is None:
+        await update.message.reply_text("Which list? shopping, todo, dreams or ideas.")
+        return
+    await send_lists(update, key)
+
+
+async def cmd_done(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if authorized(update):
+        await do_done(update, " ".join(context.args))
+
+
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not authorized(update):
         return
     await update.message.reply_text(
-        "Hi, I'm Greta 👋 Just message me in plain English and I'll file it in the right place:\n\n"
+        f"Hi, I'm {BOT_NAME}, your family PA 👋 Just message me in plain English and I'll file it in the right place:\n\n"
         "• “milk” → Shopping\n"
         "• “call the plumber” → To-Do\n"
         "• “trip to Japan” → Dreams\n"
         "• “friday pizza night” → Ideas\n"
         "• “dentist Tuesday 2pm for 30 min” → Outlook calendar\n\n"
+        "Ask me things too:\n"
+        "• “what's on today?” or /agenda → your calendar\n"
+        "• “what's on the shopping list?” or /list [shopping|todo|dreams|ideas]\n"
+        "• “done milk” or /done milk → tick it off\n\n"
         "I'll also remind you about calendar events (morning, ~1 hr before, and mid-afternoon).\n"
-        "• /agenda — see what's coming up\n"
         "• force a section: /shop /todo /dream /idea /cal"
     )
 
 
+def quick_intent(text: str):
+    """Keyword fallback for questions and tick-offs when the AI classifier is off."""
+    m = DONE_RE.match(text)
+    if m:
+        return {"section": "done", "title": m.group(2).strip()}
+    if LIST_QUERY_RE.match(text) and LIST_NAME_RE.search(text):
+        name = LIST_NAME_RE.search(text).group(1).lower().replace("to-do", "todo")
+        return {"section": "list", "list_section": LIST_ALIASES.get(name)}
+    if AGENDA_RE.match(text):
+        return {"section": "agenda"}
+    return None
+
+
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not authorized(update):
-        await update.message.reply_text("Sorry — you're not on Greta's guest list. 🙈")
+        await update.message.reply_text(f"Sorry — you're not on {BOT_NAME}'s guest list. 🙈")
         return
     text = (update.message.text or "").strip()
     if not text:
         return
 
-    data = await classify(text) if SMART else None
+    data = quick_intent(text)
+    if data is None and SMART:
+        data = await classify(text)
     section = data.get("section") if data else None
 
     if section is None:
         section = "calendar" if (CALENDAR_ENABLED and TIME_RE.search(text)) else "shopping"
 
+    if section == "agenda":
+        await send_agenda(update)
+        return
+    if section == "list":
+        key = LIST_ALIASES.get(str((data or {}).get("list_section") or "").lower())
+        await send_lists(update, key)
+        return
+    if section == "done":
+        await do_done(update, (data or {}).get("title") or text)
+        return
     if section == "calendar":
         await route_calendar(update, text, data)
         return
@@ -542,6 +707,8 @@ def main() -> None:
     app.add_handler(CommandHandler("idea", cmd_idea))
     app.add_handler(CommandHandler(["cal", "appt", "event", "calendar"], cmd_cal))
     app.add_handler(CommandHandler(["agenda", "today", "upcoming"], cmd_agenda))
+    app.add_handler(CommandHandler(["list", "lists", "show"], cmd_list))
+    app.add_handler(CommandHandler(["done", "tick"], cmd_done))
     app.add_handler(CommandHandler(["help", "start"], cmd_help))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
 

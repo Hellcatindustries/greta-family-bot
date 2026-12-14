@@ -11,6 +11,14 @@ keeps working even when your computer is off.
 /idea friday pizza       ->  Ideas Hub
 ```
 
+Greta also works as your family PA:
+
+```
+/agenda  (or "what's on today?")          ->  upcoming Outlook events
+/list [shopping|todo|dreams|ideas]        ->  show open items (or "what's on the shopping list?")
+/done milk  (or "bought the milk")        ->  ticks the item off (archives it in Notion)
+```
+
 A plain message with no command goes to your default list (Shopping List unless you change `DEFAULT_LIST`).
 
 Greta finds your four databases automatically by their **titles** — you do **not**
@@ -56,6 +64,7 @@ In Railway → your service → **Variables**, add (see `.env.example`):
 | `NOTION_TOKEN` | the integration secret from Step 1 |
 | `ALLOWED_USER_IDS` | e.g. `111111111,222222222` (optional) |
 | `DEFAULT_LIST` | `shopping` (optional) |
+| `BOT_NAME` | what she calls herself, default `Greta` (optional) |
 
 Make sure the service **start command** is `python bot.py` (the included `Procfile`
 sets this as a `worker`). Because Greta uses long-polling she needs **no** public URL
