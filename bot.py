@@ -1,7 +1,7 @@
 """
-Greta — the Fosterlang Household Telegram bot.
+Nicky (formerly Greta) — the Fosterlang Household PA, a Telegram bot.
 
-Message Greta in plain English and she works out where it belongs and files it:
+Message the bot in plain English and she works out where it belongs and files it:
 
     milk / dish soap ............... Shopping List (Notion)
     call the plumber / pay rego .... To-Do List (Notion)
@@ -9,7 +9,12 @@ Message Greta in plain English and she works out where it belongs and files it:
     friday pizza / redo garden ..... Ideas Hub (Notion)
     hair appt Wed 12 July 11:30am .. Outlook calendar
 
-She also reminds you about upcoming Outlook events:
+She also keeps the household organised, checking the Notion board for you:
+    • a morning rundown            (default 8am: overdue/due to-dos, shopping, calendar)
+    • an afternoon nudge           (default 3pm)
+    • a weekly planning message    (Sundays)
+    • /plan — prioritised plan on demand
+and reminds you about upcoming Outlook events:
     • a morning briefing            (default 8am)
     • a heads-up ~1 hour before     each event
     • an afternoon update           (default 3pm)
@@ -19,13 +24,15 @@ Environment variables (set in Railway):
     TELEGRAM_TOKEN     (required)  from @BotFather  (TELEGRAM_BOT_TOKEN also works)
     NOTION_TOKEN       (required)  Notion internal integration secret (ntn_...)
     ANTHROPIC_API_KEY  (optional)  enables smart routing to all sections
-    BOT_NAME           (optional)  what the bot calls herself (default: Greta)
+    BOT_NAME           (optional)  what the bot calls herself (default: Nicky)
     ALLOWED_USER_ID    (optional)  comma-separated Telegram user IDs (also who gets reminders)
     CLASSIFIER_MODEL   (optional)  default: claude-haiku-4-5-20251001
     # Outlook calendar (Microsoft Graph, client-credentials):
     MS_CLIENT_ID, MS_CLIENT_SECRET, MS_TENANT_ID, MS_USER_EMAIL
     TIMEZONE           (optional)  IANA tz (default: Australia/Sydney)
     MORNING_HOUR       (optional)  default 8    AFTERNOON_HOUR default 15
+    STALE_DAYS         (optional)  flag to-dos open longer than this (default 7)
+    WEEKLY_REVIEW_DAY  (optional)  0=Mon..6=Sun, day of the weekly planning message (default 6)
     PRE_EVENT_MIN      (optional)  minutes before an event to remind (default 60)
 """
 
@@ -93,14 +100,16 @@ MS_CLIENT_SECRET = os.environ.get("MS_CLIENT_SECRET", "").strip()
 MS_TENANT_ID = os.environ.get("MS_TENANT_ID", "").strip()
 MS_USER_EMAIL = os.environ.get("MS_USER_EMAIL", "").strip()
 TIMEZONE = os.environ.get("TIMEZONE", "Australia/Sydney").strip()
-BOT_NAME = os.environ.get("BOT_NAME", "Greta").strip() or "Greta"
+BOT_NAME = os.environ.get("BOT_NAME", "Nicky").strip() or "Nicky"
 CALENDAR_ENABLED = all([MS_CLIENT_ID, MS_CLIENT_SECRET, MS_TENANT_ID, MS_USER_EMAIL])
 
 MORNING_HOUR = _int_env("MORNING_HOUR", 8)
 AFTERNOON_HOUR = _int_env("AFTERNOON_HOUR", 15)
 PRE_EVENT_MIN = _int_env("PRE_EVENT_MIN", 60)
-# Reminders need a calendar to read and someone to message.
-REMINDERS_ENABLED = CALENDAR_ENABLED and bool(ALLOWED_USER_IDS)
+STALE_DAYS = _int_env("STALE_DAYS", 7)
+WEEKLY_REVIEW_DAY = _int_env("WEEKLY_REVIEW_DAY", 6)  # 0=Mon ... 6=Sun
+# Briefings need someone to message; the calendar is optional.
+REMINDERS_ENABLED = bool(ALLOWED_USER_IDS)
 
 LIST_TITLES = {
     "shopping": "Shopping List",
@@ -109,7 +118,7 @@ LIST_TITLES = {
     "idea": "Ideas Hub",
 }
 LIST_LABEL = dict(LIST_TITLES)
-SECTIONS = set(LIST_TITLES) | {"calendar", "agenda", "list", "done"}
+SECTIONS = set(LIST_TITLES) | {"calendar", "agenda", "list", "done", "plan"}
 LIST_ALIASES = {
     "shop": "shopping", "shopping": "shopping", "groceries": "shopping",
     "todo": "todo", "todos": "todo", "to-do": "todo", "tasks": "todo",
@@ -120,6 +129,11 @@ LIST_NAME_RE = re.compile(r"\b(shopping|groceries|to-?dos?|tasks|dreams?|ideas?)
 LIST_QUERY_RE = re.compile(r"^(show|list|what'?s|whats|what is|what do we have|what do we need)\b", re.I)
 AGENDA_RE = re.compile(
     r"^(agenda|schedule|what'?s on|whats on|what'?s happening|what have i got|what do i have)\b", re.I
+)
+PLAN_RE = re.compile(
+    r"^(plan|organi[sz]e|review)( (us|the week|my week|our week|the board|everything|please))?\W*$"
+    r"|^help me (get )?organi[sz]ed?\b|^what should (we|i) (do|focus)\b|^what needs (doing|attention)\b",
+    re.I,
 )
 DONE_RE = re.compile(r"^(done|finished|completed|ticked off|tick off|got the|bought the)\s+(.+)$", re.I)
 
@@ -204,8 +218,44 @@ def _page_title(page) -> str:
     return ""
 
 
-async def list_items(key: str, limit: int = 50):
-    """Return [(page_id, title)] for a list, oldest first, or None if unreachable."""
+DONE_WORDS = {"done", "complete", "completed", "finished"}
+
+
+def _is_done(page) -> bool:
+    for name, prop in (page.get("properties") or {}).items():
+        kind = prop.get("type")
+        if kind == "checkbox" and any(w in name.lower() for w in ("done", "complete")):
+            if prop.get("checkbox"):
+                return True
+        elif kind in ("status", "select"):
+            val = (prop.get(kind) or {}).get("name", "")
+            if val.lower() in DONE_WORDS:
+                return True
+    return False
+
+
+def _due_date(page):
+    dates = []
+    for name, prop in (page.get("properties") or {}).items():
+        if prop.get("type") == "date" and (prop.get("date") or {}).get("start"):
+            dates.append((0 if "due" in name.lower() else 1, prop["date"]["start"][:10]))
+    if not dates:
+        return None
+    try:
+        return datetime.strptime(min(dates)[1], "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def _created(page):
+    try:
+        return datetime.fromisoformat(page["created_time"].replace("Z", "+00:00"))
+    except (KeyError, ValueError):
+        return None
+
+
+async def list_items_full(key: str, limit: int = 100):
+    """Open items as dicts (id, title, created, due), oldest first; None if unreachable."""
     db_id = _db_ids.get(key)
     if not db_id:
         await resolve_databases()
@@ -228,9 +278,19 @@ async def list_items(key: str, limit: int = 50):
     items = []
     for page in resp.json().get("results", []):
         title = _page_title(page)
-        if title:
-            items.append((page["id"], title))
+        if title and not _is_done(page):
+            items.append(
+                {"id": page["id"], "title": title, "created": _created(page), "due": _due_date(page)}
+            )
     return items
+
+
+async def list_items(key: str, limit: int = 100):
+    """Return [(page_id, title)] for open items in a list, or None if unreachable."""
+    full = await list_items_full(key, limit)
+    if full is None:
+        return None
+    return [(i["id"], i["title"]) for i in full]
 
 
 def _match_item(items, query: str):
@@ -375,9 +435,10 @@ CLASSIFY_SYSTEM = (
     "- agenda: a question about what is coming up on the calendar (what's on today / this week)\n"
     "- list: a request to see a list's contents (what's on the shopping list); set list_section to "
     "shopping|todo|dream|idea, or null for all lists\n"
+    "- plan: asks for help getting organised, a plan, priorities, or a review of the whole board\n"
     "- done: the user says something is finished or bought and should be ticked off; "
     "title is the item\n\n"
-    'Return ONLY minified JSON: {{"section":"shopping|todo|dream|idea|calendar|agenda|list|done",'
+    'Return ONLY minified JSON: {{"section":"shopping|todo|dream|idea|calendar|agenda|list|done|plan",'
     '"list_section":"shopping|todo|dream|idea|null",'
     '"title":"short cleaned title","start":"YYYY-MM-DDTHH:MM or null",'
     '"duration_min":integer or null}}\n'
@@ -514,18 +575,143 @@ async def _broadcast(context, text):
             log.error("Reminder send to %s failed: %s", uid, exc)
 
 
-async def morning_briefing(context):
+async def gather_board():
+    """Open items from every list; unreachable lists come back as []."""
+    board = {}
+    for key in LIST_TITLES:
+        board[key] = await list_items_full(key) or []
+    return board
+
+
+def board_sections(board, today, morning: bool):
+    """Lines describing what needs attention on the Notion board."""
+    todos = board.get("todo", [])
+    overdue = [i for i in todos if i["due"] and i["due"] < today]
+    due_today = [i for i in todos if i["due"] == today]
+    soon = [i for i in todos if i["due"] and today < i["due"] <= today + timedelta(days=3)]
+    cutoff = datetime.now().astimezone() - timedelta(days=STALE_DAYS)
+    stale = [
+        i for i in todos
+        if not i["due"] and i["created"] and i["created"] < cutoff
+    ]
+    lines = []
+    if overdue:
+        lines.append("🔴 Overdue:")
+        lines += [f"  • {i['title']} (was due {i['due'].strftime('%a %d %b')})" for i in overdue[:5]]
+    if due_today:
+        lines.append("🟠 Due today:")
+        lines += [f"  • {i['title']}" for i in due_today[:5]]
+    if morning and soon:
+        lines.append("🟡 Coming up this week:")
+        lines += [f"  • {i['title']} ({i['due'].strftime('%a')})" for i in soon[:5]]
+    if stale:
+        lines.append(f"🕸 Still hanging around ({STALE_DAYS}+ days):")
+        lines += [f"  • {i['title']}" for i in stale[:3]]
+    if morning:
+        shopping = board.get("shopping", [])
+        if shopping:
+            names = ", ".join(i["title"] for i in shopping[:8])
+            more = f" +{len(shopping) - 8} more" if len(shopping) > 8 else ""
+            lines.append(f"🛒 Shopping ({len(shopping)}): {names}{more}")
+        open_todos = len(todos) - len(overdue) - len(due_today)
+        if open_todos > 0:
+            lines.append(f"📝 {open_todos} other to-do(s) open — /list todo")
+    return lines
+
+
+async def build_briefing(header: str, morning: bool) -> str:
     now = now_local()
-    start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    events = await list_events(start, start + timedelta(days=2))
-    await _broadcast(context, format_agenda("☀️ Good morning! Here's what's coming up:", events))
+    parts = [header]
+    if CALENDAR_ENABLED:
+        start = now.replace(hour=0, minute=0, second=0, microsecond=0) if morning else now
+        events = await list_events(start, start.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=2))
+        cal = format_agenda("", events).strip()
+        if events:
+            parts.append(cal)
+    lines = board_sections(await gather_board(), now.date(), morning)
+    if lines:
+        parts.append("\n".join(lines))
+    return "\n\n".join(parts) if len(parts) > 1 else ""
+
+
+async def morning_briefing(context):
+    text = await build_briefing(f"☀️ Good morning! {BOT_NAME} here with today's rundown.", True)
+    await _broadcast(context, text or f"☀️ Good morning! Nothing on the board — enjoy the calm. 🎉")
+    if now_local().weekday() == WEEKLY_REVIEW_DAY:
+        await weekly_review(context)
 
 
 async def afternoon_update(context):
+    text = await build_briefing("👋 Afternoon check-in — what still needs doing:", False)
+    if text:
+        await _broadcast(context, text)
+
+
+async def plan_with_ai(summary: str) -> str:
+    system = (
+        f"You are {BOT_NAME}, a warm, practical family personal assistant. Given the family's "
+        "calendar and Notion lists, write a short prioritised plan: what to tackle first, what "
+        "can wait, and one gentle suggestion to stay organised. Plain text, under 150 words, "
+        "no markdown headings."
+    )
+    body = {
+        "model": CLASSIFIER_MODEL,
+        "max_tokens": 400,
+        "system": system,
+        "messages": [{"role": "user", "content": summary}],
+    }
+    headers = {
+        "x-api-key": ANTHROPIC_API_KEY,
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=45) as client:
+            r = await client.post("https://api.anthropic.com/v1/messages", headers=headers, json=body)
+            r.raise_for_status()
+            return r.json()["content"][0]["text"].strip()
+    except Exception as exc:  # noqa: BLE001
+        log.error("Plan error: %s", exc)
+        return ""
+
+
+async def build_review(header: str, days: int) -> str:
     now = now_local()
-    end = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=2)
-    events = await list_events(now, end)
-    await _broadcast(context, format_agenda("👋 Afternoon check-in — still ahead:", events))
+    parts = [header]
+    if CALENDAR_ENABLED:
+        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        events = await list_events(start, start + timedelta(days=days))
+        if events:
+            parts.append(format_agenda("", events).strip())
+    board = await gather_board()
+    lines = board_sections(board, now.date(), True)
+    if lines:
+        parts.append("\n".join(lines))
+    ideas = board.get("idea", [])
+    if ideas:
+        parts.append("💡 Ideas parked: " + ", ".join(i["title"] for i in ideas[:5]))
+    text = "\n\n".join(parts)
+    if SMART and len(parts) > 1:
+        plan = await plan_with_ai(text)
+        if plan:
+            text += f"\n\n🧭 {BOT_NAME}'s suggestion:\n{plan}"
+    return text if len(parts) > 1 else ""
+
+
+async def weekly_review(context):
+    text = await build_review(f"🗓 Weekly planning from {BOT_NAME} — the week ahead:", 7)
+    if text:
+        await _broadcast(context, text)
+
+
+async def send_plan(update: Update) -> None:
+    text = await build_review(f"🧭 {BOT_NAME}'s plan:", 3)
+    await update.message.reply_text(text or "Everything's clear — nothing needs your attention. 🎉")
+
+
+async def cmd_plan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if authorized(update):
+        await send_plan(update)
 
 
 async def check_upcoming(context):
@@ -633,14 +819,18 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "Ask me things too:\n"
         "• “what's on today?” or /agenda → your calendar\n"
         "• “what's on the shopping list?” or /list [shopping|todo|dreams|ideas]\n"
-        "• “done milk” or /done milk → tick it off\n\n"
-        "I'll also remind you about calendar events (morning, ~1 hr before, and mid-afternoon).\n"
+        "• “done milk” or /done milk → tick it off\n"
+        "• /plan → I check the whole board and calendar and tell you what to tackle first\n\n"
+        "I keep an eye on the Notion board for you: a morning rundown (overdue and due to-dos, shopping, "
+        "calendar), an afternoon nudge, and a weekly planning message. I'll also give a heads-up before calendar events.\n"
         "• force a section: /shop /todo /dream /idea /cal"
     )
 
 
 def quick_intent(text: str):
     """Keyword fallback for questions and tick-offs when the AI classifier is off."""
+    if PLAN_RE.match(text):
+        return {"section": "plan"}
     m = DONE_RE.match(text)
     if m:
         return {"section": "done", "title": m.group(2).strip()}
@@ -671,6 +861,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if section == "agenda":
         await send_agenda(update)
         return
+    if section == "plan":
+        await send_plan(update)
+        return
     if section == "list":
         key = LIST_ALIASES.get(str((data or {}).get("list_section") or "").lower())
         await send_lists(update, key)
@@ -691,7 +884,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 # --- Startup -----------------------------------------------------------------
 
 async def post_init(app: Application) -> None:
-    log.info("Greta starting up — resolving Notion databases…")
+    log.info("%s starting up — resolving Notion databases…", BOT_NAME)
     await resolve_databases()
     log.info(
         "Smart routing: %s | Calendar: %s | Reminders: %s",
@@ -709,6 +902,7 @@ def main() -> None:
     app.add_handler(CommandHandler(["agenda", "today", "upcoming"], cmd_agenda))
     app.add_handler(CommandHandler(["list", "lists", "show"], cmd_list))
     app.add_handler(CommandHandler(["done", "tick"], cmd_done))
+    app.add_handler(CommandHandler(["plan", "organise", "organize", "review"], cmd_plan))
     app.add_handler(CommandHandler(["help", "start"], cmd_help))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
 
@@ -716,13 +910,14 @@ def main() -> None:
         tz = _tz()
         app.job_queue.run_daily(morning_briefing, time=dtime(MORNING_HOUR, 0, tzinfo=tz))
         app.job_queue.run_daily(afternoon_update, time=dtime(AFTERNOON_HOUR, 0, tzinfo=tz))
-        app.job_queue.run_repeating(check_upcoming, interval=900, first=120)
+        if CALENDAR_ENABLED:
+            app.job_queue.run_repeating(check_upcoming, interval=900, first=120)
         log.info(
-            "Reminders on: morning %02d:00, afternoon %02d:00, %d-min pre-event.",
+            "Briefings on: morning %02d:00, afternoon %02d:00, %d-min pre-event.",
             MORNING_HOUR, AFTERNOON_HOUR, PRE_EVENT_MIN,
         )
 
-    log.info("Greta is listening for messages.")
+    log.info("%s is listening for messages.", BOT_NAME)
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 

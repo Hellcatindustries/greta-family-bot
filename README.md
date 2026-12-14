@@ -1,4 +1,4 @@
-# Greta — Fosterlang Household Telegram bot
+# Nicky (formerly Greta) — Fosterlang Household PA, a Telegram bot
 
 Message Greta on Telegram and she files it into the right list in your Notion hub,
 **instantly**. She writes to Notion directly with her own integration token, so she
@@ -11,13 +11,22 @@ keeps working even when your computer is off.
 /idea friday pizza       ->  Ideas Hub
 ```
 
-Greta also works as your family PA:
+Nicky is also your family PA and keeps an eye on the Notion board:
 
 ```
 /agenda  (or "what's on today?")          ->  upcoming Outlook events
 /list [shopping|todo|dreams|ideas]        ->  show open items (or "what's on the shopping list?")
 /done milk  (or "bought the milk")        ->  ticks the item off (archives it in Notion)
+/plan  (or "help me get organised")       ->  checks the board + calendar and says what to tackle first
 ```
+
+Without being asked, she messages everyone in `ALLOWED_USER_IDS`:
+- **Morning rundown** (8am): overdue / due-today / due-this-week to-dos, shopping list, calendar.
+- **Afternoon nudge** (3pm): what is still overdue, due today, or has been sitting for `STALE_DAYS` days. Silent if nothing needs attention.
+- **Weekly planning** (Sundays, after the morning rundown): the week ahead, plus ideas parked. With `ANTHROPIC_API_KEY` set she adds a short prioritised suggestion.
+
+To get due-date nudges, give the To-Do List a **Date** property (a name containing "due" is preferred). Items marked Done (checkbox or Status) are ignored.
+
 
 A plain message with no command goes to your default list (Shopping List unless you change `DEFAULT_LIST`).
 
@@ -64,7 +73,8 @@ In Railway → your service → **Variables**, add (see `.env.example`):
 | `NOTION_TOKEN` | the integration secret from Step 1 |
 | `ALLOWED_USER_IDS` | e.g. `111111111,222222222` (optional) |
 | `DEFAULT_LIST` | `shopping` (optional) |
-| `BOT_NAME` | what she calls herself, default `Greta` (optional) |
+| `BOT_NAME` | what she calls herself, default `Nicky` (optional) |
+| `STALE_DAYS` / `WEEKLY_REVIEW_DAY` | tuning for nudges (optional, defaults 7 / 6=Sunday) |
 
 Make sure the service **start command** is `python bot.py` (the included `Procfile`
 sets this as a `worker`). Because Greta uses long-polling she needs **no** public URL
